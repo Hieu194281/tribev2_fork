@@ -155,6 +155,7 @@ class TribeModel(TribeExperiment):
         cache_folder: str | Path = None,
         cluster: str = None,
         device: str = "auto",
+        extractor_device: str | None = None,
         config_update: dict | None = None,
     ) -> "TribeModel":
         """Load a trained model from a checkpoint directory or HuggingFace Hub repo.
@@ -177,7 +178,13 @@ class TribeModel(TribeExperiment):
             Cluster backend forwarded to feature-extractor infra
             (``"auto"`` by default).
         device:
-            Torch device string.  ``"auto"`` selects CUDA when available.
+            Torch device string for the brain model.
+            ``"auto"`` selects CUDA when available.
+        extractor_device:
+            Torch device string for feature extractors (text, audio,
+            video).  When ``None`` (default), extractors use the same
+            *device*.  Set to ``"cpu"`` on low-VRAM GPUs so that only
+            the brain model occupies the GPU.
         config_update:
             Optional dictionary of config overrides applied after the
             YAML config is loaded.
@@ -191,6 +198,7 @@ class TribeModel(TribeExperiment):
             Path(cache_folder).mkdir(parents=True, exist_ok=True)
         if device == "auto":
             device = "cuda" if torch.cuda.is_available() else "cpu"
+        ext_dev = extractor_device if extractor_device is not None else device
         checkpoint_dir = Path(checkpoint_dir)
         if checkpoint_dir.exists():
             config_path = checkpoint_dir / "config.yaml"
@@ -198,14 +206,33 @@ class TribeModel(TribeExperiment):
         else:
             from huggingface_hub import hf_hub_download
 
-            repo_id = str(checkpoint_dir)
+            repo_id = checkpoint_dir.as_posix()
             config_path = hf_hub_download(repo_id, "config.yaml")
             ckpt_path = hf_hub_download(repo_id, checkpoint_name)
+        # On Windows, PosixPath objects serialized in the YAML cannot be
+        # instantiated. Register a custom constructor that converts them to
+        # platform-appropriate Path objects.
+        class _SafePathLoader(yaml.UnsafeLoader):
+            pass
+
+        def _posix_path_constructor(loader, node):
+            args = loader.construct_sequence(node)
+            return Path(*args)
+
+        _SafePathLoader.add_constructor(
+            "tag:yaml.org,2002:python/object/apply:pathlib.PosixPath",
+            _posix_path_constructor,
+        )
+
         with open(config_path, "r") as f:
-            config = ConfDict(yaml.load(f, Loader=yaml.UnsafeLoader))
+            config = ConfDict(yaml.load(f, Loader=_SafePathLoader))
         for modality in ["text", "audio", "video"]:
             config[f"data.{modality}_feature.infra.folder"] = cache_folder
             config[f"data.{modality}_feature.infra.cluster"] = cluster
+        # Override extractor devices
+        config["data.text_feature.device"] = ext_dev
+        config["data.audio_feature.device"] = ext_dev
+        config["data.video_feature.image.device"] = ext_dev
 
         for param in [
             "infra.workdir",

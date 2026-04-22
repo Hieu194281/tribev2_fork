@@ -93,10 +93,7 @@ class ExtractWordsFromAudio(EventsTransform):
 
     @staticmethod
     def _get_transcript_from_audio(wav_filename: Path, language: str) -> pd.DataFrame:
-        import json
-        import os
-        import subprocess
-        import tempfile
+        import whisperx
 
         language_codes = dict(
             english="en", french="fr", spanish="es", dutch="nl", chinese="zh"
@@ -104,46 +101,37 @@ class ExtractWordsFromAudio(EventsTransform):
         if language not in language_codes:
             raise ValueError(f"Language {language} not supported")
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        compute_type = "float16"
+        # Force CPU for whisperx to avoid VRAM contention with the brain model.
+        # On GPUs with >=12GB VRAM, this can be changed to "cuda".
+        device = "cpu"
+        compute_type = "int8"
+        lang_code = language_codes[language]
 
-        with tempfile.TemporaryDirectory() as output_dir:
-            logger.info("Running whisperx via uvx...")
-            cmd = [
-                "uvx",
-                "whisperx",
-                str(wav_filename),
-                "--model",
-                "large-v3",
-                "--language",
-                language_codes[language],
-                "--device",
-                device,
-                "--compute_type",
-                compute_type,
-                "--batch_size",
-                "16",
-                "--align_model",
-                "WAV2VEC2_ASR_LARGE_LV60K_960H" if language == "english" else "",
-                "--output_dir",
-                output_dir,
-                "--output_format",
-                "json",
-            ]
-            cmd = [c for c in cmd if c]  # remove empty args
-            env = {k: v for k, v in os.environ.items() if k != "MPLBACKEND"}
-            result = subprocess.run(cmd, capture_output=True, text=True, env=env)
-            if result.returncode != 0:
-                raise RuntimeError(f"whisperx failed:\n{result.stderr}")
+        logger.info("Running whisperx (Python API) on %s...", device)
+        model = whisperx.load_model(
+            "large-v3", device, compute_type=compute_type, language=lang_code
+        )
+        audio = whisperx.load_audio(str(wav_filename))
+        result = model.transcribe(audio, batch_size=16, language=lang_code)
 
-            json_path = Path(output_dir) / f"{wav_filename.stem}.json"
-            transcript = json.loads(json_path.read_text())
+        # Align word-level timestamps
+        align_model, align_metadata = whisperx.load_align_model(
+            language_code=lang_code, device=device
+        )
+        result = whisperx.align(
+            result["segments"], align_model, align_metadata, audio, device,
+            return_char_alignments=False,
+        )
+        # Free GPU memory from whisperx models
+        del model, align_model
+        if device == "cuda":
+            torch.cuda.empty_cache()
 
         words = []
-        for i, segment in enumerate(transcript["segments"]):
-            sentence = segment["text"]
+        for i, segment in enumerate(result["segments"]):
+            sentence = segment.get("text", "")
             sentence = sentence.replace('"', "")
-            for word in segment["words"]:
+            for word in segment.get("words", []):
                 if "start" not in word:
                     continue
                 word_dict = {
